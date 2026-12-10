@@ -89,6 +89,12 @@ on:
 permissions: {}
 
 env:
+  MAVEN_ARGS: >-
+    -Daether.connector.http.retryHandler.count=8
+    -Daether.connector.http.retryHandler.interval=10000
+    -Daether.connector.http.retryHandler.intervalMax=180000
+    -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+    -Daether.connector.basic.threads=2
   JACOCO: org.jacoco:jacoco-maven-plugin:0.8.14
   CYCLONEDX: org.cyclonedx:cyclonedx-maven-plugin:2.9.1
   SONAR: org.sonarsource.scanner.maven:sonar-maven-plugin:5.9.0.7382
