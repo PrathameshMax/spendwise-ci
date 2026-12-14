@@ -56,6 +56,7 @@ env:
   KUBECONFORM_VERSION: v0.8.0
   KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
   KUBERNETES_VERSION: 1.31.0
+  ECR_REGISTRY: 775722456982.dkr.ecr.ap-south-1.amazonaws.com
 
 jobs:
   image:
@@ -221,6 +222,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: AWS credentials (OIDC)
+        if: steps.names.outputs.publish == 'true'
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::775722456982:role/spendwise-ecr-push
+          aws-region: ap-south-1
+
+      - name: Log in to ECR
+        if: steps.names.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.ECR_REGISTRY }}
+
       # Same inputs and the warm cache from the scan build, so this produces the
       # layers that were just scanned. BuildKit adds its own max-mode provenance
       # and SBOM to the manifest.
@@ -236,6 +250,7 @@ jobs:
           tags: |
             ${{ steps.names.outputs.image }}:${{ github.sha }}
             ${{ steps.names.outputs.image }}:main
+            ${{ env.ECR_REGISTRY }}/${{ inputs.image-name }}:${{ github.sha }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
