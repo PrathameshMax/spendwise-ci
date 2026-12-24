@@ -393,3 +393,45 @@ jobs:
       image-scan: ${{ inputs.image-scan }}
     secrets:
       PACKAGES_READ_TOKEN: ${{ secrets.PACKAGES_READ_TOKEN }}
+
+  # ---- Deploy to DEV (main only) --------------------------------------------
+  # Rolls the new digest out to DEV, then records it in Parameter Store, where
+  # Terraform reads it at env-up. When DEV is down, it only records it.
+  deploy-dev:
+    needs: container
+    if: ${{ !cancelled() && !failure() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.container.outputs.digest != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+    env:
+      REPO: ${{ inputs.image-name }}
+      DIGEST: ${{ needs.container.outputs.digest }}
+      IMAGE: 775722456982.dkr.ecr.ap-south-1.amazonaws.com/${{ inputs.image-name }}@${{ needs.container.outputs.digest }}
+      CLUSTER: spendwise-dev
+    steps:
+      - name: AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::775722456982:role/spendwise-ecs-deploy
+          aws-region: ap-south-1
+
+      - name: Deploy to DEV and record the release
+        shell: bash
+        run: |
+          SERVICE="${REPO#spendwise-}"
+          STATUS=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --query 'services[0].status' --output text 2>/dev/null || true)
+          if [ "$STATUS" = "ACTIVE" ]; then
+            CURRENT=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --query 'services[0].taskDefinition' --output text)
+            aws ecs describe-task-definition --task-definition "$CURRENT" --query taskDefinition \
+              | jq --arg name "$SERVICE" --arg image "$IMAGE" '(.containerDefinitions[] | select(.name == $name) | .image) = $image | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)' > taskdef.json
+            NEW=$(aws ecs register-task-definition --cli-input-json file://taskdef.json --query taskDefinition.taskDefinitionArn --output text)
+            aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" --task-definition "$NEW" > /dev/null
+            aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE"
+            RUNNING=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --query 'services[0].taskDefinition' --output text)
+            test "$RUNNING" = "$NEW" || { echo "::error::Rolled back to $RUNNING"; exit 1; }
+          else
+            echo "DEV is down; env-up will deploy this digest"
+          fi
+          aws ssm put-parameter --name "/spendwise/dev/releases/$REPO" --type String --value "$DIGEST" --overwrite > /dev/null
+          echo "Released $IMAGE to DEV" >> "$GITHUB_STEP_SUMMARY"
