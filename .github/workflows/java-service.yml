@@ -394,9 +394,13 @@ jobs:
     secrets:
       PACKAGES_READ_TOKEN: ${{ secrets.PACKAGES_READ_TOKEN }}
 
-  # ---- Deploy to DEV (main only) --------------------------------------------
-  # Rolls the new digest out to DEV, then records it in Parameter Store, where
-  # Terraform reads it at env-up. When DEV is down, it only records it.
+  # ---- Deploy: DEV, then SIT, then UAT (main only) --------------------------
+  # One digest moves through the environments; nothing is rebuilt. Each job
+  # rolls it out, then records it in Parameter Store, where Terraform reads it
+  # at env-up. When an environment is down, the job only records it.
+  #   deploy-dev: every main build
+  #   deploy-sit: after DEV, then the security suite runs against SIT
+  #   deploy-uat: after SIT passed, once a reviewer approves the uat environment
   deploy-dev:
     needs: container
     if: ${{ !cancelled() && !failure() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.container.outputs.digest != '' }}
@@ -405,10 +409,10 @@ jobs:
     permissions:
       id-token: write
     env:
+      ENV_NAME: dev
       REPO: ${{ inputs.image-name }}
       DIGEST: ${{ needs.container.outputs.digest }}
       IMAGE: 775722456982.dkr.ecr.ap-south-1.amazonaws.com/${{ inputs.image-name }}@${{ needs.container.outputs.digest }}
-      CLUSTER: spendwise-dev
     steps:
       - name: AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
@@ -416,10 +420,13 @@ jobs:
           role-to-assume: arn:aws:iam::775722456982:role/spendwise-ecs-deploy
           aws-region: ap-south-1
 
-      - name: Deploy to DEV and record the release
+      - &deploy
+        name: Deploy and record the release
+        id: deploy
         shell: bash
         run: |
           SERVICE="${REPO#spendwise-}"
+          CLUSTER="spendwise-$ENV_NAME"
           STATUS=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --query 'services[0].status' --output text 2>/dev/null || true)
           if [ "$STATUS" = "ACTIVE" ]; then
             CURRENT=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --query 'services[0].taskDefinition' --output text)
@@ -430,8 +437,70 @@ jobs:
             aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE"
             RUNNING=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --query 'services[0].taskDefinition' --output text)
             test "$RUNNING" = "$NEW" || { echo "::error::Rolled back to $RUNNING"; exit 1; }
+            echo "live=true" >> "$GITHUB_OUTPUT"
           else
-            echo "DEV is down; env-up will deploy this digest"
+            echo "$ENV_NAME is down; env-up will deploy this digest"
+            echo "live=false" >> "$GITHUB_OUTPUT"
           fi
-          aws ssm put-parameter --name "/spendwise/dev/releases/$REPO" --type String --value "$DIGEST" --overwrite > /dev/null
-          echo "Released $IMAGE to DEV" >> "$GITHUB_STEP_SUMMARY"
+          aws ssm put-parameter --name "/spendwise/$ENV_NAME/releases/$REPO" --type String --value "$DIGEST" --overwrite > /dev/null
+          echo "Released $IMAGE to $ENV_NAME" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-sit:
+    needs: [container, deploy-dev]
+    if: ${{ !cancelled() && !failure() && needs.deploy-dev.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: sit
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      live: ${{ steps.deploy.outputs.live }}
+    env:
+      ENV_NAME: sit
+      REPO: ${{ inputs.image-name }}
+      DIGEST: ${{ needs.container.outputs.digest }}
+      IMAGE: 775722456982.dkr.ecr.ap-south-1.amazonaws.com/${{ inputs.image-name }}@${{ needs.container.outputs.digest }}
+    steps:
+      - name: AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::775722456982:role/spendwise-ecs-deploy-sit
+          aws-region: ap-south-1
+
+      - *deploy
+
+      - name: Check out the security suite
+        if: steps.deploy.outputs.live == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: PrathameshMax/spendwise-platform
+          path: spendwise-platform
+          sparse-checkout: postman
+          persist-credentials: false
+
+      - name: Security regression against SIT
+        if: steps.deploy.outputs.live == 'true'
+        run: bash spendwise-platform/postman/security.sh sit
+
+  deploy-uat:
+    needs: [container, deploy-sit]
+    if: ${{ !cancelled() && !failure() && needs.deploy-sit.outputs.live == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: uat
+    permissions:
+      id-token: write
+    env:
+      ENV_NAME: uat
+      REPO: ${{ inputs.image-name }}
+      DIGEST: ${{ needs.container.outputs.digest }}
+      IMAGE: 775722456982.dkr.ecr.ap-south-1.amazonaws.com/${{ inputs.image-name }}@${{ needs.container.outputs.digest }}
+    steps:
+      - name: AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::775722456982:role/spendwise-ecs-deploy-uat
+          aws-region: ap-south-1
+
+      - *deploy
